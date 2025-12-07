@@ -1,0 +1,197 @@
+// ====================================================
+// ESP32 Data Logger + Smart Forecast Engine (Linear Regression)
+// ====================================================
+
+var FORECAST_HOURS = 24;
+
+// ====================================================
+// Web Receiver
+// ====================================================
+
+function doGet(e) { return handleResponse(e); }
+function doPost(e) { return handleResponse(e); }
+
+function handleResponse(e) {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(10000);
+
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Sheet1");
+
+    var payload;
+    if (e.postData && e.postData.contents) {
+      payload = JSON.parse(e.postData.contents);
+    } else if (e.parameter) {
+      payload = e.parameter;
+    } else {
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'error',
+        message: 'No data received'
+      }));
+    }
+
+    var timestamp = new Date();
+    var data = [timestamp];
+
+    if (payload.temperature !== undefined) data.push(parseFloat(payload.temperature));
+    if (payload.humidity !== undefined) data.push(parseFloat(payload.humidity));
+    if (payload.pressure !== undefined) data.push(parseFloat(payload.pressure));
+    if (payload.distance !== undefined) data.push(parseFloat(payload.distance));
+
+    sheet.appendRow(data);
+
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'success',
+      timestamp: timestamp.toString()
+    }));
+
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'error',
+      message: err.toString()
+    }));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu("Sensor Data")
+    .addItem("Generate Forecast", "generateForecasts")
+    .addItem("Clear All Data", "clearData")
+    .addToUi();
+}
+
+function clearData() {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Sheet1");
+  var lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    sheet.deleteRows(2, lastRow - 1);
+  }
+  SpreadsheetApp.getUi().alert("All data cleared!");
+}
+
+function toNum(v) {
+  var n = parseFloat(v);
+  return isNaN(n) ? NaN : n;
+}
+
+// ====================================================
+// Linear Regression for Trend Forecasting
+// ====================================================
+function linearRegression(series, h) {
+  var n = series.length;
+  var sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+
+  // Calculate sums for linear regression
+  for (var i = 0; i < n; i++) {
+    sumX += i;
+    sumY += series[i];
+    sumXY += i * series[i];
+    sumX2 += i * i;
+  }
+
+  // Calculate slope (m) and intercept (b)
+  var m = (n * sumXY - sumX * sumY) / (n * sumX2 - sumX * sumX);
+  var b = (sumY - m * sumX) / n;
+
+  // Forecast the next h values using the linear equation y = mx + b
+  var forecasts = [];
+  for (var k = 1; k <= h; k++) {
+    forecasts.push(m * (n + k) + b);  // Predict for future time steps
+  }
+
+  return forecasts;
+}
+
+// ====================================================
+// MAIN SMART FORECAST ENGINE (Linear Regression only)
+// ====================================================
+
+function generateForecasts() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("Sheet1");
+  var fSheet = ss.getSheetByName("Forecasts");
+
+  if (!fSheet) fSheet = ss.insertSheet("Forecasts");
+
+  // Clear sheet
+  fSheet.clear();
+  
+  // Set header row
+  fSheet.getRange(1, 1, 1, 13).setValues([[
+    "Timestamp",
+    "TempForecasts", "TempUpper", "TempLower",
+    "HumForecasts", "HumUpper", "HumLower",
+    "PresForecasts", "PresUpper", "PresLower",
+    "DistForecasts", "DistUpper", "DistLower"
+  ]]);
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 3) {
+    SpreadsheetApp.getUi().alert("Not enough data to forecast.");
+    return;
+  }
+
+  var raw = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
+
+  var timestamps = [], T = [], H = [], P = [], D = [];
+  raw.forEach(r => {
+    timestamps.push(new Date(r[0]));
+    T.push(toNum(r[1]));
+    H.push(toNum(r[2]));
+    P.push(toNum(r[3]));
+    D.push(toNum(r[4]));
+  });
+
+  var lastTs = timestamps[timestamps.length - 1];
+
+  var sensors = [
+    { name: "Temp", values: T },
+    { name: "Hum", values: H },
+    { name: "Pres", values: P },
+    { name: "Dist", values: D }
+  ];
+
+  var results = {};
+
+  sensors.forEach(sensor => {
+    var clean = sensor.values.filter(v => !isNaN(v));
+    var n = clean.length;
+    var result;
+
+    if (n < 20) return;
+
+    // Use Linear Regression for forecasting trend
+    result = linearRegression(clean, FORECAST_HOURS);
+
+    results[sensor.name] = result;
+  });
+
+  // Write forecasts into columns
+  for (var i = 0; i < FORECAST_HOURS; i++) {
+    var nextTs = new Date(lastTs.getTime() + (i + 1) * 3600000);
+
+    fSheet.appendRow([
+      nextTs,
+
+      results["Temp"] ? results["Temp"][i] : "",
+      results["Temp"] ? results["Temp"][i] * 1.05 : "",
+      results["Temp"] ? results["Temp"][i] * 0.95 : "",
+
+      results["Hum"] ? results["Hum"][i] : "",
+      results["Hum"] ? results["Hum"][i] * 1.05 : "",
+      results["Hum"] ? results["Hum"][i] * 0.95 : "",
+
+      results["Pres"] ? results["Pres"][i] : "",
+      results["Pres"] ? results["Pres"][i] * 1.05 : "",
+      results["Pres"] ? results["Pres"][i] * 0.95 : "",
+
+      results["Dist"] ? results["Dist"][i] : "",
+      results["Dist"] ? results["Dist"][i] * 1.05 : "",
+      results["Dist"] ? results["Dist"][i] * 0.95 : "",
+    ]);
+  }
+
+  SpreadsheetApp.getUi().alert("Linear Regression Forecast Completed!");
+}
